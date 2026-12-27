@@ -90,6 +90,17 @@ if (["cursor-stall", "cursor-delayed-shutdown", "cursor-slow-tool", "cursor-stea
   });
   return;
 }
+if (process.env.SMOKE_MODE === "codex-final") {
+  // A finished codex run: an optional write, an optional commit elsewhere, and a final message.
+  if (process.env.SMOKE_WRITE_FILE) fs.writeFileSync(process.env.SMOKE_WRITE_FILE, "written by fake cli\n");
+  if (process.env.SMOKE_COMMIT_DIR) {
+    require("node:child_process").execFileSync("git", ["-C", process.env.SMOKE_COMMIT_DIR,
+      "-c", "user.name=smoke", "-c", "user.email=smoke@example.invalid", "commit", "-q", "--allow-empty", "-m", "during the run"]);
+  }
+  const outAt = args.indexOf("-o");
+  if (outAt !== -1) fs.writeFileSync(args[outAt + 1].replace(/^"(.*)"$/, "$1"), process.env.SMOKE_FINAL || "done\n");
+  process.exit(0);
+}
 if (process.env.SMOKE_MODE === "capture") {
   fs.writeFileSync(process.env.SMOKE_ARGS_FILE, JSON.stringify(args));
   if (process.env.SMOKE_ENV_FILE) fs.writeFileSync(process.env.SMOKE_ENV_FILE, JSON.stringify(capturedEnv()));

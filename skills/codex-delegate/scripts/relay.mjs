@@ -80,6 +80,19 @@
  *                           the system temp dir, so the repo under review stays clean).
  *   -h, --help              Show this help.
  *
+ * Run controls (all off unless asked for):
+ *   --watch <dir>           A git repository the run must NOT change; repeatable. It is
+ *                           compared before and after (HEAD, status and the content of
+ *                           already-dirty files). A change, or a state that cannot be read,
+ *                           makes status "failed" and exit code 4. Ignored files are not seen.
+ *   --require-return <list> Comma-separated field names the final message must carry, each
+ *                           starting a line ("Changes:" or "## Changes"). A completed run that
+ *                           misses one gets status "failed" and exit code 6. Ask for the
+ *                           same fields in the brief.
+ *   --no-subagents          Turn Codex's multi-agent features off for this run.
+ *   --no-memories           Turn Codex's memory feature, its use and its generation off.
+ *   --checksums             Write SHA256SUMS over the run's files beside result.json.
+ *
  * Result: written to <out-dir>/result.json and summarized on stdout —
  *   status, exitCode, signal, codexVersion, threadId (for a later resume), finalMessage
  *   (Codex's own report), touchedFiles (git porcelain, null if git can't report), stderrTail on a
@@ -109,11 +122,13 @@
  */
 
 import {spawn, execSync, execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, writeFileSync, renameSync, readFileSync, existsSync, appendFileSync, openSync, fstatSync, readSync, closeSync } from "node:fs";
-import {join, resolve, basename, dirname } from "node:path";
+import { mkdirSync, writeFileSync, renameSync, readFileSync, existsSync, appendFileSync, openSync, fstatSync, readSync, closeSync, lstatSync, readdirSync, readlinkSync, realpathSync } from "node:fs";
+import {join, relative, resolve, basename, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { constants, tmpdir } from "node:os";
 import { StringDecoder } from "node:string_decoder";
+import { TextDecoder } from "node:util";
+import { createHash } from "node:crypto";
 
 // A loaded Windows host made a 10s ceiling abort healthy dispatches; allow 60s (see #149).
 const VERSION_PROBE_TIMEOUT_MS = 60_000;
@@ -130,6 +145,9 @@ const SAFE_MODEL = /^[A-Za-z0-9][A-Za-z0-9._:/-]*$/;
 const BARE_TOKEN = /^[a-z][a-z0-9-]*$/i;
 
 const IMPLEMENTER_KEY = "codex";
+const RETURN_FIELD = /^[A-Za-z][A-Za-z0-9 _-]*$/;
+const FINGERPRINT_UNREADABLE = "<unreadable>";
+const FINGERPRINT_DIRECTORY = "<directory>";
 
 function applyFleetLane(opts, flagged) {
   if (!opts.lane) return;
@@ -197,6 +215,11 @@ function parseArgs(argv) {
     skipGitRepoCheck: false,
     timeout: null,
     outDir: null,
+    watch: [],
+    requireReturn: [],
+    noSubagents: false,
+    noMemories: false,
+    checksums: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -232,6 +255,11 @@ function parseArgs(argv) {
       case "--skip-git-repo-check": opts.skipGitRepoCheck = true; break;
       case "--timeout": opts.timeout = next(); flagged.add("timeout"); break;
       case "--out-dir": opts.outDir = resolve(next()); break;
+      case "--watch": opts.watch.push(resolve(next())); break;
+      case "--require-return": opts.requireReturn.push(...next().split(",").map((name) => name.trim()).filter(Boolean)); if (!opts.requireReturn.length) fail("--require-return needs at least one field name"); break;
+      case "--no-subagents": opts.noSubagents = true; break;
+      case "--no-memories": opts.noMemories = true; break;
+      case "--checksums": opts.checksums = true; break;
       default:
         fail(`unknown option: ${arg}`);
     }
@@ -264,6 +292,13 @@ function parseArgs(argv) {
   }
   if (opts.subagentEffort !== null && !BARE_TOKEN.test(opts.subagentEffort)) {
     fail(`invalid --subagent-effort "${opts.subagentEffort}" (expected a non-empty bare token)`);
+  }
+  const badField = opts.requireReturn.find((name) => !RETURN_FIELD.test(name));
+  if (badField !== undefined) {
+    fail(`invalid --require-return field "${badField}" (expected letters, digits, spaces, _ or -)`);
+  }
+  if (opts.noSubagents && (opts.subagentModel !== null || opts.subagentEffort !== null)) {
+    fail("--no-subagents cannot be combined with --subagent-model or --subagent-effort");
   }
   if (opts.keepEnv.length && !opts.cleanEnv) {
     fail("--keep-env requires --clean-env");
@@ -473,6 +508,8 @@ function buildArgv(opts, finalPath) {
   if (opts.webSearch !== null) argv.push("-c", `web_search=${opts.webSearch}`);
   if (opts.networkAccess) argv.push("-c", "sandbox_workspace_write.network_access=true");
   if (opts.noProjectDoc) argv.push("-c", "project_doc_max_bytes=0");
+  if (opts.noSubagents) argv.push("-c", "features.multi_agent=false", "-c", "features.multi_agent_v2=false");
+  if (opts.noMemories) argv.push("-c", "features.memories=false", "-c", "memories.use_memories=false", "-c", "memories.generate_memories=false");
   if (opts.skipGitRepoCheck) argv.push("--skip-git-repo-check");
   argv.push("-"); // read the prompt from stdin
   return argv;
@@ -542,6 +579,8 @@ function makeResultWriter(opts, version, run) {
       cleanEnv: opts.cleanEnv,
       ignoreUserConfig: opts.ignoreUserConfig,
       noProjectDoc: opts.noProjectDoc,
+      noSubagents: opts.noSubagents,
+      noMemories: opts.noMemories,
       keepEnv: opts.keepEnv,
       codexVersion: version,
       startedAt: run.startedAt,
@@ -557,7 +596,311 @@ function makeResultWriter(opts, version, run) {
     const temporary = `${run.resultPath}.${process.pid}.tmp`;
     writeFileSync(temporary, `${JSON.stringify(result, null, 2)}\n`, "utf8");
     renameSync(temporary, run.resultPath);
+    if (opts.checksums) writeChecksums(run);
     return result;
+  };
+}
+
+function gitRepoRoot(cwd) {
+  // Porcelain paths are relative to the repository ROOT, not to the directory git ran in
+  // (--porcelain forces status.relativePaths off). Joining them against a --cd that is a
+  // subdirectory would look for <repo>/src/src/file and find nothing at either end.
+  try {
+    return execFileSync("git", ["rev-parse", "--show-toplevel"], {
+      cwd,
+      encoding: "utf8",
+      timeout: 10_000,
+      killSignal: "SIGKILL",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).replace(/\n$/, "") || null;
+  } catch {
+    return null;
+  }
+}
+
+function gitStatusEntries(cwd) {
+  // -z so a path containing a space, a quote, or a newline stays one field rather than being
+  // quoted and escaped; -uall so an untracked directory is expanded into its files, because a
+  // collapsed "?? dir/" line never changes when a file inside it does.
+  try {
+    const output = execFileSync("git", ["status", "--porcelain", "-z", "-uall"], {
+      cwd,
+      timeout: 10_000,
+      killSignal: "SIGKILL",
+      stdio: ["ignore", "pipe", "ignore"],
+      maxBuffer: 64 * 1024 * 1024,
+    });
+    const fields = new TextDecoder("utf-8", { fatal: true }).decode(output)
+      .split("\0").filter((field) => field.length > 0);
+    const entries = [];
+    for (let i = 0; i < fields.length; i += 1) {
+      const entry = fields[i];
+      const status = entry.slice(0, 2);
+      const path = entry.slice(3);
+      // R and C can sit in EITHER status column, and under -z such an entry is followed by its
+      // origin path as its own unprefixed field. Consume that field in both cases. A rename
+      // origin belongs in the dirty set (the file moved away from it); a copy origin does not,
+      // since a copy source can be a perfectly clean file.
+      const renamed = status.includes("R");
+      const copied = status.includes("C");
+      let origin = null;
+      if (renamed || copied) {
+        i += 1;
+        origin = fields[i] ?? null;
+      }
+      entries.push({ status, path, origin });
+    }
+    return entries;
+  } catch {
+    return null;
+  }
+}
+
+function dirtyPaths(cwd) {
+  const entries = gitStatusEntries(cwd);
+  if (entries === null) return null;
+  const paths = [];
+  for (const entry of entries) {
+    paths.push(entry.path);
+    if (entry.status.includes("R") && entry.origin !== null) paths.push(entry.origin);
+  }
+  return paths;
+}
+
+function asciiFold(value) {
+  return value.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+}
+
+function canonicalFilePath(path) {
+  const absolute = resolve(path);
+  let parent;
+  try { parent = realpathSync.native(dirname(absolute)); } catch { return absolute; }
+  const leaf = basename(absolute);
+  const canonical = join(parent, leaf);
+  try { lstatSync(canonical); } catch { return canonical; }
+  try {
+    const entries = readdirSync(parent);
+    if (entries.includes(leaf)) return canonical;
+    const matches = entries.filter((entry) => asciiFold(entry) === asciiFold(leaf));
+    return join(parent, matches.length === 1 ? matches[0] : leaf);
+  } catch {
+    return canonical;
+  }
+}
+
+function gitPathKey(root, path) {
+  let canonicalRoot;
+  try { canonicalRoot = realpathSync.native(root); } catch { canonicalRoot = resolve(root); }
+  const key = relative(canonicalRoot, canonicalFilePath(path));
+  return process.platform === "win32" ? key.replaceAll("\\", "/") : key;
+}
+
+function gitPathIsExcluded(root, path, excluded, foldedExcluded) {
+  return excluded.has(path) ||
+    (foldedExcluded.has(asciiFold(path)) && excluded.has(gitPathKey(root, join(root, path))));
+}
+
+function gitTripwireState(cwd, excludedPaths) {
+  const root = gitRepoRoot(cwd);
+  if (root === null) return null;
+  const entries = gitStatusEntries(cwd);
+  if (entries === null) return null;
+  const excluded = new Set(excludedPaths.map((path) => gitPathKey(root, path)));
+  const foldedExcluded = new Set([...excluded].map(asciiFold));
+  return entries.flatMap((entry) => [
+    [entry.status, "path", entry.path],
+    ...(entry.origin === null ? [] : [[entry.status.replace(/[^RC]/g, " "), "origin", entry.origin]]),
+  ]
+    .filter(([, , path]) => !gitPathIsExcluded(root, path, excluded, foldedExcluded)));
+}
+
+function pathFingerprint(absolutePath) {
+  // Identity, not just bytes: a retargeted symlink, a flipped mode bit, or a file replaced by a
+  // directory are all writes, and none of them change file contents.
+  let stats;
+  try {
+    stats = lstatSync(absolutePath);
+  } catch (error) {
+    // Absence is a state, not a failure - it differs from every real fingerprint, so a deletion
+    // or a re-creation still registers. Any other errno means we genuinely cannot tell.
+    return error && error.code === "ENOENT" ? "absent" : FINGERPRINT_UNREADABLE;
+  }
+  if (stats.isSymbolicLink()) {
+    try {
+      return `symlink:${readlinkSync(absolutePath, { encoding: "buffer" }).toString("hex")}`;
+    } catch {
+      return FINGERPRINT_UNREADABLE;
+    }
+  }
+  // A directory in the dirty set is a submodule, whose contents belong to another repository.
+  // Reported as unknown coverage rather than silently passed off as unchanged.
+  if (stats.isDirectory()) return FINGERPRINT_DIRECTORY;
+  if (!stats.isFile()) return FINGERPRINT_UNREADABLE;
+  let fd;
+  try {
+    // Streamed rather than read whole: an unignored multi-gigabyte artifact must not be pulled
+    // into memory just to answer whether it changed.
+    const hash = createHash("sha256");
+    fd = openSync(absolutePath, "r");
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    for (;;) {
+      const read = readSync(fd, buffer, 0, buffer.length, null);
+      if (read <= 0) break;
+      hash.update(buffer.subarray(0, read));
+    }
+    return `file:${(stats.mode & 0o7777).toString(8)}:${hash.digest("hex")}`;
+  } catch {
+    return FINGERPRINT_UNREADABLE;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* already closed */ }
+    }
+  }
+}
+
+function gitIndexFingerprints(root, paths) {
+  if (paths.length === 0) return new Map();
+  try {
+    const output = execFileSync("git", ["ls-files", "--stage", "-z"], {
+      cwd: root,
+      timeout: 10_000,
+      killSignal: "SIGKILL",
+      stdio: ["ignore", "pipe", "ignore"],
+      maxBuffer: 64 * 1024 * 1024,
+    });
+    const wanted = new Set(paths);
+    const prints = new Map(paths.map((path) => [path, []]));
+    for (const field of new TextDecoder("utf-8", { fatal: true }).decode(output).split("\0")) {
+      if (!field) continue;
+      const separator = field.indexOf("\t");
+      if (separator === -1) return null;
+      const path = field.slice(separator + 1);
+      if (wanted.has(path)) prints.get(path).push(field.slice(0, separator));
+    }
+    return prints;
+  } catch {
+    return null;
+  }
+}
+
+function fingerprintPaths(root, paths) {
+  // `complete` goes false the moment one path cannot be fingerprinted, so the caller reports
+  // "unknown" instead of an unearned clean bill of health.
+  const indexPrints = gitIndexFingerprints(root, paths);
+  const prints = new Map();
+  let complete = indexPrints !== null;
+  for (const path of paths) {
+    const file = pathFingerprint(join(root, path));
+    if (file === FINGERPRINT_UNREADABLE || file === FINGERPRINT_DIRECTORY) complete = false;
+    prints.set(path, { file, index: indexPrints?.get(path) ?? null });
+  }
+  return { prints, complete };
+}
+
+function fingerprintDirtyPaths(cwd, excludedPaths) {
+  // Only the already-dirty set is covered. A path that is clean at dispatch and gets written
+  // surfaces as a brand-new porcelain line anyway, and fingerprinting a whole repository per run
+  // would cost far more than the case it covers.
+  const root = gitRepoRoot(cwd);
+  if (root === null) return null;
+  const paths = dirtyPaths(cwd);
+  if (paths === null) return null;
+  const excluded = new Set(excludedPaths.map((path) => gitPathKey(root, path)));
+  const foldedExcluded = new Set([...excluded].map(asciiFold));
+  return {
+    root,
+    ...fingerprintPaths(root, paths.filter((path) => !gitPathIsExcluded(root, path, excluded, foldedExcluded))),
+  };
+}
+
+function changedDirtyPaths(before) {
+  // Re-fingerprint exactly the baseline paths, not whatever happens to be dirty now: a path the
+  // run newly dirtied is already reported by the porcelain comparison, and letting an unreadable
+  // one of those blind this signal would be a regression, not caution.
+  if (!before) return { changed: [], complete: false };
+  const now = fingerprintPaths(before.root, [...before.prints.keys()]);
+  const changed = [];
+  for (const [path, print] of before.prints) {
+    const current = now.prints.get(path);
+    const fileKnown = print.file !== FINGERPRINT_UNREADABLE && current.file !== FINGERPRINT_UNREADABLE;
+    const fileChanged = fileKnown &&
+      !(print.file === FINGERPRINT_DIRECTORY && current.file === FINGERPRINT_DIRECTORY) &&
+      current.file !== print.file;
+    const indexChanged = print.index !== null && current.index !== null &&
+      JSON.stringify(current.index) !== JSON.stringify(print.index);
+    if (fileChanged || indexChanged) changed.push(path);
+  }
+  return { changed: changed.sort(), complete: before.complete && now.complete };
+}
+
+function readOnlyVerdict(beforeTree, afterTree, beforeFingerprints) {
+  // Three-valued on purpose. Proof of a write settles it even when the other signal is unknown;
+  // only when nothing is proven AND coverage is incomplete is the answer genuinely unknown.
+  // Collapsing that last case to false is the false assurance a tripwire must never give.
+  const changed = changedDirtyPaths(beforeFingerprints);
+  const porcelainMoved =
+    beforeTree !== null && afterTree !== null && JSON.stringify(beforeTree) !== JSON.stringify(afterTree);
+  if (porcelainMoved || changed.changed.length > 0) return true;
+  if (beforeTree === null || afterTree === null || !changed.complete) return null;
+  return false;
+}
+
+function writeChecksums(run) {
+  const files = [run.briefPath, run.eventsPath, run.finalPath, run.stderrPath, run.resultPath].filter((path) => existsSync(path));
+  const lines = files.map((path) => `${createHash("sha256").update(readFileSync(path)).digest("hex")}  ${basename(path)}`);
+  writeFileSync(join(dirname(run.resultPath), "SHA256SUMS"), `${lines.join("\n")}\n`, "utf8");
+}
+
+function gitHead(cwd) {
+  try {
+    return execFileSync("git", ["rev-parse", "--verify", "-q", "HEAD"], { cwd, encoding: "utf8", timeout: 10_000, stdio: ["ignore", "pipe", "ignore"] }).trim();
+  } catch {
+    return ""; // a repository with no commit yet
+  }
+}
+
+// Refused up front: a folder that cannot be compared would otherwise look unchanged.
+function checkWatched(opts) {
+  if (!opts.watch.length) return;
+  const own = gitRepoRoot(opts.cd);
+  for (const dir of opts.watch) {
+    const root = existsSync(dir) ? gitRepoRoot(dir) : null;
+    if (root === null) fail(`--watch "${dir}" is not inside a git repository`);
+    if (root === own) fail(`--watch "${dir}" is the repository the run works in (--cd)`);
+  }
+}
+
+// Snapshot now, and hand back a verdict: false unchanged, true changed, null cannot tell.
+function watchFolder(dir, run) {
+  const artifacts = [run.briefPath, run.eventsPath, run.finalPath, run.stderrPath, run.resultPath, join(dirname(run.resultPath), "SHA256SUMS")];
+  const head = gitHead(dir);
+  const tree = gitTripwireState(dir, artifacts);
+  const fingerprints = fingerprintDirtyPaths(dir, artifacts);
+  return { dir, changed: () => (gitHead(dir) !== head ? true : readOnlyVerdict(tree, gitTripwireState(dir, artifacts), fingerprints)) };
+}
+
+function missingFields(names, message) {
+  return names.filter((name) => !new RegExp(`^[ \\t]*(?:#{1,6}[ \\t]+|[-*][ \\t]+)?[*_]*${name}[*_]*[ \\t]*(?::|\\r?$)`, "im").test(message));
+}
+
+// Judged here, on every outcome, so the result file and the exit code cannot disagree.
+function withRunChecks(opts, writeResult, watched) {
+  return (extra) => {
+    const fields = { ...extra };
+    if (opts.requireReturn.length && fields.status === "completed") {
+      fields.missingReturnFields = missingFields(opts.requireReturn, fields.finalMessage || "");
+      if (fields.missingReturnFields.length) {
+        Object.assign(fields, { status: "failed", exitCode: 6, error: `the final message is missing: ${fields.missingReturnFields.join(", ")}` });
+      }
+    }
+    if (watched.length) {
+      fields.watched = watched.map(({ dir, changed }) => ({ dir, changed: changed() }));
+      const hit = fields.watched.filter((entry) => entry.changed !== false);
+      if (hit.length) {
+        Object.assign(fields, { status: "failed", exitCode: 4, error: `a watched folder changed or could not be read: ${hit.map((entry) => entry.dir).join(", ")}` });
+      }
+    }
+    return writeResult(fields);
   };
 }
 
@@ -791,6 +1134,7 @@ function main() {
 
   // Prepare the run dir before probing, so a preflight that times out or fails still has
   // somewhere to publish result.json rather than exiting silently.
+  checkWatched(opts);
   const run = prepareRunDir(opts, brief);
   const probeTimeoutMs = versionProbeTimeout(opts);
   const env = codexEnv(opts);
@@ -806,7 +1150,8 @@ function main() {
     return;
   }
 
-  dispatchToCodex(opts, brief, run, writeResult, env);
+  const watched = opts.watch.map((dir) => watchFolder(dir, run));
+  dispatchToCodex(opts, brief, run, withRunChecks(opts, writeResult, watched), env);
 }
 
 function printSummary(result, resultPath) {

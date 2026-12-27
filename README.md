@@ -1,8 +1,10 @@
 # delegate-skills
 
-[![relay smoke](https://img.shields.io/github/actions/workflow/status/amElnagdy/delegate-skills/relays.yml?branch=master&label=relay%20smoke)](https://github.com/amElnagdy/delegate-skills/actions/workflows/relays.yml)
-[![skills.sh](https://www.skills.sh/b/amElnagdy/delegate-skills)](https://www.skills.sh/amElnagdy/delegate-skills)
-[![License](https://img.shields.io/github/license/amElnagdy/delegate-skills)](LICENSE)
+[![relay smoke](https://img.shields.io/github/actions/workflow/status/Shehabhub/delegate-skills/relays.yml?branch=master&label=relay%20smoke)](https://github.com/Shehabhub/delegate-skills/actions/workflows/relays.yml)
+[![License](https://img.shields.io/github/license/Shehabhub/delegate-skills)](LICENSE)
+
+> A fork of [amElnagdy/delegate-skills](https://github.com/amElnagdy/delegate-skills) (MIT), which holds the
+> design and nearly all of the code. This fork adds [run controls to the Codex relay](#added-in-this-fork).
 
 **Create your fleet of lanes. One orchestrator, the right implementer for every job.**
 
@@ -11,7 +13,7 @@ Discover the implementer CLIs already installed on your machine, organize them i
 you keep the review and the commit.
 
 ```bash
-npx skills add amElnagdy/delegate-skills
+npx skills add Shehabhub/delegate-skills
 ```
 
 Then ask your orchestrating agent to create the fleet:
@@ -38,6 +40,21 @@ flowchart LR
   C --> R
   R --> L["You land the commit"]
 ```
+
+## Added in this fork
+
+Optional checks on a Codex run, decided by the relay instead of the implementer's own report:
+
+- `--watch <dir>`: fail the run if a repository it must not touch changed.
+- `--require-return "A,B"`: fail the run if the final report skips a field you asked for.
+- `--no-subagents`, `--no-memories`: keep a review to one agent that starts clean.
+- `--checksums`: fingerprint the run's files so a later edit is noticeable.
+
+All are off by default, so the upstream behaviour is unchanged. Limits of each:
+[codex-delegate](skills/codex-delegate/SKILL.md). Only the Codex relay has them.
+
+How they are checked: the repository tests run them against a simulated Codex, and Codex CLI 0.173 accepts the
+subagent and memory switches (`codex features list`). They have not yet been exercised in a live model run.
 
 ## Choose how you delegate
 
@@ -165,15 +182,15 @@ then see [CONTRIBUTING.md](CONTRIBUTING.md).
 Browse first:
 
 ```bash
-npx skills add amElnagdy/delegate-skills --list
+npx skills add Shehabhub/delegate-skills --list
 ```
 
 Install the package, the setup skill, or one implementer skill:
 
 ```bash
-npx skills add amElnagdy/delegate-skills
-npx skills add amElnagdy/delegate-skills --skill delegate-setup
-npx skills add amElnagdy/delegate-skills --skill codex-delegate
+npx skills add Shehabhub/delegate-skills
+npx skills add Shehabhub/delegate-skills --skill delegate-setup
+npx skills add Shehabhub/delegate-skills --skill codex-delegate
 ```
 
 To pin an installation, append an existing release tag as `@vMAJOR.MINOR.PATCH`. The Skills CLI
@@ -182,8 +199,8 @@ installs by git ref, not by `metadata.version` in `SKILL.md`.
 Install for a specific agent, or globally:
 
 ```bash
-npx skills add amElnagdy/delegate-skills --skill codex-delegate --agent claude-code
-npx skills add amElnagdy/delegate-skills --global
+npx skills add Shehabhub/delegate-skills --skill codex-delegate --agent claude-code
+npx skills add Shehabhub/delegate-skills --global
 ```
 
 Works with any orchestrating agent the [Skills CLI](https://github.com/vercel-labs/skills) supports.
