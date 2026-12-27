@@ -924,7 +924,7 @@ function reportUnavailable(writeResult, resultPath) {
   const result = writeResult({ status: "codex_unavailable", exitCode: 127, signal: null, threadId: null, finalMessage: "", touchedFiles: null });
   printSummary(result, resultPath);
   process.stderr.write("relay: `codex` not found on PATH. Install it (npm i -g @openai/codex) and run `codex login`.\n");
-  process.exit(127);
+  process.exit(result.exitCode);
 }
 
 // ponytail: bound the summary to the final 64 KiB; read stderrPath for longer diagnostics.
@@ -1073,8 +1073,9 @@ function dispatchToCodex(opts, brief, run, writeResult, env) {
         killChild(child, "SIGKILL");
         // the child may flush files during the grace window; refresh the snapshot so the
         // artifact matches the tree the orchestrator will actually find
-        writeResult({ ...abortedFields, touchedFiles: gitTouchedFiles(opts.cd) });
-        process.exit(result.exitCode);
+        // Exit with the verdict of this last write, which is the one result.json keeps.
+        const final = writeResult({ ...abortedFields, touchedFiles: gitTouchedFiles(opts.cd) });
+        process.exit(final.exitCode);
       }, 2000);
     });
   }
@@ -1103,7 +1104,7 @@ function dispatchToCodex(opts, brief, run, writeResult, env) {
     clearWatchdog();
     const result = writeResult({ status: "failed", exitCode: 1, signal: null, threadId, finalMessage: "", touchedFiles: gitTouchedFiles(opts.cd), error: String(err && err.message ? err.message : err) });
     printSummary(result, run.resultPath);
-    process.exit(1);
+    process.exit(result.exitCode);
   });
 
   child.on("close", (code, signal) => {

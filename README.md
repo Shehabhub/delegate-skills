@@ -53,8 +53,8 @@ Optional checks on a Codex run, decided by the relay instead of the implementer'
 All are off by default, so the upstream behaviour is unchanged. Limits of each:
 [codex-delegate](skills/codex-delegate/SKILL.md). Only the Codex relay has them.
 
-How they are checked: the repository tests run them against a simulated Codex, and Codex CLI 0.173 accepts the
-subagent and memory switches (`codex features list`). They have not yet been exercised in a live model run.
+How they are checked: the repository tests run them against a simulated Codex. What was checked against a real
+CLI is in the "Verification status" list below. They have not yet been exercised in a live model run.
 
 Also fixed here, for every relay: on a Windows checkout `--help` printed as overwritten lines. Scripts now keep
 LF line endings (`.gitattributes`).
@@ -421,7 +421,8 @@ Per skill — platform, CLI version, and what the run exercised:
   absent from the shared read-only tripwire scenario matrix, which runs `claude` and `grok` only —
   its tripwire helpers are parity-enforced byte-identical, but no zcode-specific worktree-state run
   is recorded. No macOS or Linux run is recorded.
-- `codex-delegate` — macOS, `codex` codex-cli 0.150.1: fresh `workspace-write` dispatch against a
+- `codex-delegate` — the fork's subagent and memory switches, Windows 11, `codex` codex-cli 0.173.0:
+  `codex features list` accepted them; no live model run. Upstream record: macOS, `codex` codex-cli 0.150.1: fresh `workspace-write` dispatch against a
   throwaway repo created the briefed file and reported it in `touchedFiles`, with `status:
   "completed"` and exit 0; a `--read-only` dispatch left the tree clean (`touchedFiles: []`) and
   returned a `threadId`; a follow-up `--session <id>` resume against that thread was asked to recall
