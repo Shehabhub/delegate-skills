@@ -91,6 +91,7 @@ if (["cursor-stall", "cursor-delayed-shutdown", "cursor-slow-tool", "cursor-stea
   return;
 }
 if (process.env.SMOKE_MODE === "codex-final") {
+  if (process.env.SMOKE_REMOVE_EMPTY_DIR) fs.rmdirSync(process.env.SMOKE_REMOVE_EMPTY_DIR);
   // A finished codex run: an optional write, an optional commit elsewhere, and a final message.
   if (process.env.SMOKE_WRITE_FILE) fs.writeFileSync(process.env.SMOKE_WRITE_FILE, "written by fake cli\n");
   if (process.env.SMOKE_COMMIT_DIR) {

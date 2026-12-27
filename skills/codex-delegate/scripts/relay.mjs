@@ -256,7 +256,12 @@ function parseArgs(argv) {
       case "--timeout": opts.timeout = next(); flagged.add("timeout"); break;
       case "--out-dir": opts.outDir = resolve(next()); break;
       case "--watch": opts.watch.push(resolve(next())); break;
-      case "--require-return": opts.requireReturn.push(...next().split(",").map((name) => name.trim()).filter(Boolean)); if (!opts.requireReturn.length) fail("--require-return needs at least one field name"); break;
+      case "--require-return": {
+        const names = next().split(",").map((name) => name.trim()).filter(Boolean);
+        if (!names.length) fail("--require-return needs at least one field name");
+        opts.requireReturn.push(...names);
+        break;
+      }
       case "--no-subagents": opts.noSubagents = true; break;
       case "--no-memories": opts.noMemories = true; break;
       case "--checksums": opts.checksums = true; break;
@@ -549,7 +554,11 @@ function prepareRunDir(opts, brief) {
     briefPath: join(outDir, "brief.txt"),
     stderrPath: join(outDir, "stderr.txt"),
     resultPath: join(outDir, "result.json"),
+    checksumsPath: opts.checksums ? join(outDir, "SHA256SUMS") : null,
   };
+  if ((opts.requireReturn.length || opts.checksums) && existsSync(run.finalPath)) {
+    fail("--out-dir already contains final.txt; use a fresh directory for return checks or checksums");
+  }
   writeFileSync(run.briefPath, brief, "utf8");
   writeFileSync(run.eventsPath, "", "utf8");
   writeFileSync(run.stderrPath, "", "utf8");
@@ -596,7 +605,7 @@ function makeResultWriter(opts, version, run) {
     const temporary = `${run.resultPath}.${process.pid}.tmp`;
     writeFileSync(temporary, `${JSON.stringify(result, null, 2)}\n`, "utf8");
     renameSync(temporary, run.resultPath);
-    if (opts.checksums) writeChecksums(run);
+    if (run.checksumsPath) writeChecksums(run);
     return result;
   };
 }
@@ -848,14 +857,14 @@ function readOnlyVerdict(beforeTree, afterTree, beforeFingerprints) {
 function writeChecksums(run) {
   const files = [run.briefPath, run.eventsPath, run.finalPath, run.stderrPath, run.resultPath].filter((path) => existsSync(path));
   const lines = files.map((path) => `${createHash("sha256").update(readFileSync(path)).digest("hex")}  ${basename(path)}`);
-  writeFileSync(join(dirname(run.resultPath), "SHA256SUMS"), `${lines.join("\n")}\n`, "utf8");
+  writeFileSync(run.checksumsPath, `${lines.join("\n")}\n`, "utf8");
 }
 
 function gitHead(cwd) {
   try {
     return execFileSync("git", ["rev-parse", "--verify", "-q", "HEAD"], { cwd, encoding: "utf8", timeout: 10_000, stdio: ["ignore", "pipe", "ignore"] }).trim();
-  } catch {
-    return ""; // a repository with no commit yet
+  } catch (error) {
+    return error.status === 1 ? "" : null; // No commit yet, or the probe itself failed.
   }
 }
 
@@ -872,11 +881,18 @@ function checkWatched(opts) {
 
 // Snapshot now, and hand back a verdict: false unchanged, true changed, null cannot tell.
 function watchFolder(dir, run) {
-  const artifacts = [run.briefPath, run.eventsPath, run.finalPath, run.stderrPath, run.resultPath, join(dirname(run.resultPath), "SHA256SUMS")];
+  const artifacts = [run.briefPath, run.eventsPath, run.finalPath, run.stderrPath, run.resultPath];
+  if (run.checksumsPath) artifacts.push(run.checksumsPath);
   const head = gitHead(dir);
   const tree = gitTripwireState(dir, artifacts);
   const fingerprints = fingerprintDirtyPaths(dir, artifacts);
-  return { dir, changed: () => (gitHead(dir) !== head ? true : readOnlyVerdict(tree, gitTripwireState(dir, artifacts), fingerprints)) };
+  return { dir, changed() {
+    const current = gitHead(dir);
+    const known = current !== null && head !== null;
+    if (known && current !== head) return true;
+    const verdict = readOnlyVerdict(tree, gitTripwireState(dir, artifacts), fingerprints);
+    return known || verdict === true ? verdict : null;
+  } };
 }
 
 function missingFields(names, message) {

@@ -236,6 +236,9 @@ the working tree, the orchestrator reviews and commits. See [review-and-land.md]
 
 ## Run controls in result.json
 
+Choose a fresh `--out-dir` for each run or resume with `--require-return` or `--checksums`.
+If it already contains `final.txt`, the relay exits 2 before dispatch to avoid accepting an earlier report.
+
 `--watch` adds `watched: [{ dir, changed }]` (`changed` is `false`, `true`, or `null` when the state
 could not be read, which fails like a change). `--require-return` adds `missingReturnFields` to a
 completed run. A tripped control sets `status` to `failed` and `exitCode` to `4` (watched folder) or

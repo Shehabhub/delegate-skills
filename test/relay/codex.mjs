@@ -503,18 +503,17 @@ const control = (name, flags, env = {}, work = h.freshRepo(`work-control-${name}
   const result = existsSync(join(outDir, "result.json")) ? h.result(outDir) : null;
   return { status: run.status, stderr: run.stderr, args, result, outDir };
 };
-const overrides = (args) => args.flatMap((arg, i) => (arg === "-c" ? [args[i + 1]] : []));
 const OFF = ["features.multi_agent=false", "features.multi_agent_v2=false", "features.memories=false",
   "memories.use_memories=false", "memories.generate_memories=false"];
 
 const plain = control("plain", []);
 h.check("codex run controls: none asked, nothing added",
-  plain.status === 0 && !overrides(plain.args).some((override) => OFF.includes(override))
+  plain.status === 0 && !configOverrides(plain.args).some((override) => OFF.includes(override))
     && !existsSync(join(plain.outDir, "SHA256SUMS")) && !("watched" in plain.result) && !("missingReturnFields" in plain.result));
 
 const off = control("off", ["--no-subagents", "--no-memories", "--session", "thread-abc"]);
 h.check("codex --no-subagents/--no-memories: every override follows resume",
-  off.status === 0 && OFF.every((override) => overrides(off.args.slice(off.args.indexOf("resume"))).includes(override))
+  off.status === 0 && OFF.every((override) => configOverrides(off.args.slice(off.args.indexOf("resume"))).includes(override))
     && off.result.noSubagents === true && off.result.noMemories === true);
 
 const clash = control("clash", ["--no-subagents", "--subagent-effort", "low"]);
@@ -535,11 +534,18 @@ h.check("codex --require-return: a final message without the fields fails with e
     && missing.result.missingReturnFields.join(",") === "Changes,Tests");
 const badName = control("return-bad", ["--require-return", "a(b"]);
 h.check("codex --require-return: a bad field name is a usage error", badName.status === 2 && !existsSync(badName.outDir));
+const emptyRepeat = control("return-empty-repeat", ["--require-return", "Tests", "--require-return", " , "]);
+h.check("codex --require-return: each occurrence needs a field", emptyRepeat.status === 2 && !existsSync(emptyRepeat.outDir));
 
 const answered = control("return-ok", ["--require-return", "Changes,Tests"],
   { SMOKE_MODE: "codex-final", SMOKE_FINAL: "## Changes\n- one\n**Tests:** ran them\n" });
 h.check("codex --require-return: headings and labelled lines both count",
   answered.status === 0 && answered.result.status === "completed" && answered.result.missingReturnFields.length === 0);
+for (const flag of ["--require-return", "--checksums"]) {
+  const stale = control(`stale-${flag}`, ["--out-dir", answered.outDir, flag, ...(flag === "--checksums" ? [] : ["Tests"])]);
+  h.check(`codex ${flag}: refuses a previous final message before overwriting artifacts`,
+    stale.status === 2 && /final\.txt/.test(stale.stderr) && h.result(answered.outDir).startedAt === answered.result.startedAt);
+}
 const prose = control("return-prose", ["--require-return", "Tests"], { SMOKE_MODE: "codex-final", SMOKE_FINAL: "No Tests were run.\n" });
 h.check("codex --require-return: a mention inside a sentence does not count", prose.status === 6);
 
@@ -553,6 +559,16 @@ h.check("codex --watch: a commit there is a change even with a clean tree",
   committed.status === 4 && committed.result.watched[0].changed === true);
 
 const kept = h.freshRepo("watched-kept-codex");
+const lostDir = join(h.freshRepo("watched-lost-codex"), "empty");
+mkdirSync(lostDir);
+const lost = control("watch-lost", ["--watch", lostDir], { SMOKE_MODE: "codex-final", SMOKE_REMOVE_EMPTY_DIR: lostDir });
+h.check("codex --watch: an unreadable repository fails with unknown coverage",
+  lost.status === 4 && lost.result.watched[0].changed === null);
+const nestedOut = join(kept, "out");
+const unexpectedSum = control("watch-sums", ["--watch", kept, "--out-dir", nestedOut],
+  { SMOKE_MODE: "codex-final", SMOKE_WRITE_FILE: join(nestedOut, "SHA256SUMS") });
+h.check("codex --watch: SHA256SUMS is watched when --checksums is off",
+  unexpectedSum.status === 4 && h.result(nestedOut).watched[0].changed === true);
 const quiet = control("watch-quiet", ["--watch", kept]);
 h.check("codex --watch: an untouched folder passes and is recorded",
   quiet.status === 0 && quiet.result.watched.length === 1 && quiet.result.watched[0].changed === false);
