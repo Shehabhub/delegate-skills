@@ -79,6 +79,26 @@ The helper defaults to a write-capable (`workspace-write`) sandbox and writes it
 dir, so the repo under review stays clean. It **never commits** — see step 5. Mechanics, flags, and the
 `result.json` shape: [references/dispatch-and-poll.md](references/dispatch-and-poll.md).
 
+#### Run controls (optional)
+
+Use these when you want the relay, not the implementer's report, to judge part of the run. All are off
+unless you pass them, and each must be passed again on a resume.
+
+| Flag | What it does | What it does not do |
+|---|---|---|
+| `--watch <dir>` | Fails the run (exit 4) if that git repository changed: HEAD, status, or an already-dirty file. Repeatable. | It does not see ignored files, and it detects a change after it happened; it does not block it. |
+| `--require-return "Changes,Tests,Gaps"` | Fails a completed run (exit 6) whose final message lacks a line starting with each name. | It checks that the field is there, not that it is true. |
+| `--no-subagents` | Turns Codex's multi-agent features off for the run. | The relay sets the switches; it does not verify what Codex exposed. |
+| `--no-memories` | Turns Codex's memory feature, its use and its generation off. | Same: switches set, not verified. |
+| `--checksums` | Writes `SHA256SUMS` over the run's files beside `result.json`. | It is not a signature: whoever can edit the files can rewrite it. |
+
+For a review of a checkout the run must leave alone:
+
+```bash
+node "<skill-dir>/scripts/relay.mjs" --brief brief.txt --cd /path/to/scratch-copy \
+  --watch /path/to/real-repo --require-return "Findings,Not checked" --no-subagents --no-memories --checksums
+```
+
 ### 3. Wait for completion
 
 The helper blocks until Codex finishes, so back it with whatever your orchestrator offers and resume

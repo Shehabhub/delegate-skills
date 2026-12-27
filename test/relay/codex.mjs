@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -490,4 +491,78 @@ if (existsSync(orphanGrandPidFile)) {
   const orphanPid = Number(readFileSync(orphanGrandPidFile, "utf8"));
   try { process.kill(orphanPid, "SIGKILL"); } catch { /* already gone */ }
 }
+
+// ---- codex run controls: all off unless asked for ----
+const control = (name, flags, env = {}, work = h.freshRepo(`work-control-${name}-codex`)) => {
+  const outDir = join(h.scratch, `out-control-${name}-codex`);
+  const argsFile = join(h.scratch, `args-control-${name}-codex`);
+  const run = spawnSync(process.execPath,
+    [h.relayPath("codex"), "--brief", h.briefPath, "--cd", work, "--out-dir", outDir, ...flags],
+    { env: { ...h.baseEnv, SMOKE_MODE: "capture", SMOKE_ARGS_FILE: argsFile, ...env }, encoding: "utf8" });
+  const args = existsSync(argsFile) ? JSON.parse(readFileSync(argsFile, "utf8")) : [];
+  const result = existsSync(join(outDir, "result.json")) ? h.result(outDir) : null;
+  return { status: run.status, stderr: run.stderr, args, result, outDir };
+};
+const overrides = (args) => args.flatMap((arg, i) => (arg === "-c" ? [args[i + 1]] : []));
+const OFF = ["features.multi_agent=false", "features.multi_agent_v2=false", "features.memories=false",
+  "memories.use_memories=false", "memories.generate_memories=false"];
+
+const plain = control("plain", []);
+h.check("codex run controls: none asked, nothing added",
+  plain.status === 0 && !overrides(plain.args).some((override) => OFF.includes(override))
+    && !existsSync(join(plain.outDir, "SHA256SUMS")) && !("watched" in plain.result) && !("missingReturnFields" in plain.result));
+
+const off = control("off", ["--no-subagents", "--no-memories", "--session", "thread-abc"]);
+h.check("codex --no-subagents/--no-memories: every override follows resume",
+  off.status === 0 && OFF.every((override) => overrides(off.args.slice(off.args.indexOf("resume"))).includes(override))
+    && off.result.noSubagents === true && off.result.noMemories === true);
+
+const clash = control("clash", ["--no-subagents", "--subagent-effort", "low"]);
+h.check("codex --no-subagents: refused beside a subagent setting",
+  clash.status === 2 && /--no-subagents/.test(clash.stderr) && !existsSync(clash.outDir));
+
+const sums = control("sums", ["--checksums"]);
+const sumLines = existsSync(join(sums.outDir, "SHA256SUMS")) ? readFileSync(join(sums.outDir, "SHA256SUMS"), "utf8").trim().split("\n") : [];
+h.check("codex --checksums: every listed file hashes to what is written, result.json included",
+  sums.status === 0 && sumLines.some((line) => line.endsWith("  result.json")) && sumLines.every((line) => {
+    const [hash, name] = line.split("  ");
+    return createHash("sha256").update(readFileSync(join(sums.outDir, name))).digest("hex") === hash;
+  }));
+
+const missing = control("return-missing", ["--require-return", "Changes, Tests"]);
+h.check("codex --require-return: a final message without the fields fails with exit 6",
+  missing.status === 6 && missing.result.status === "failed" && missing.result.exitCode === 6
+    && missing.result.missingReturnFields.join(",") === "Changes,Tests");
+const badName = control("return-bad", ["--require-return", "a(b"]);
+h.check("codex --require-return: a bad field name is a usage error", badName.status === 2 && !existsSync(badName.outDir));
+
+const answered = control("return-ok", ["--require-return", "Changes,Tests"],
+  { SMOKE_MODE: "codex-final", SMOKE_FINAL: "## Changes\n- one\n**Tests:** ran them\n" });
+h.check("codex --require-return: headings and labelled lines both count",
+  answered.status === 0 && answered.result.status === "completed" && answered.result.missingReturnFields.length === 0);
+const prose = control("return-prose", ["--require-return", "Tests"], { SMOKE_MODE: "codex-final", SMOKE_FINAL: "No Tests were run.\n" });
+h.check("codex --require-return: a mention inside a sentence does not count", prose.status === 6);
+
+const written = h.freshRepo("watched-written-codex");
+const dirtied = control("watch-written", ["--watch", written], { SMOKE_MODE: "codex-final", SMOKE_WRITE_FILE: join(written, "new.txt") });
+h.check("codex --watch: a file written there fails the run with exit 4",
+  dirtied.status === 4 && dirtied.result.status === "failed" && dirtied.result.watched[0].changed === true);
+const moved = h.freshRepo("watched-commit-codex");
+const committed = control("watch-commit", ["--watch", moved], { SMOKE_MODE: "codex-final", SMOKE_COMMIT_DIR: moved });
+h.check("codex --watch: a commit there is a change even with a clean tree",
+  committed.status === 4 && committed.result.watched[0].changed === true);
+
+const kept = h.freshRepo("watched-kept-codex");
+const quiet = control("watch-quiet", ["--watch", kept]);
+h.check("codex --watch: an untouched folder passes and is recorded",
+  quiet.status === 0 && quiet.result.watched.length === 1 && quiet.result.watched[0].changed === false);
+
+const notRepo = join(h.scratch, "watched-plain-codex");
+mkdirSync(notRepo, { recursive: true });
+const refused = control("watch-plain", ["--watch", notRepo]);
+h.check("codex --watch: a folder git cannot read is refused before the run",
+  refused.status === 2 && /git repository/.test(refused.stderr) && !existsSync(refused.outDir));
+const own = h.freshRepo("watched-own-codex");
+const self = control("watch-own", ["--watch", own], {}, own);
+h.check("codex --watch: the working repository itself is refused", self.status === 2 && !existsSync(self.outDir));
 }

@@ -233,3 +233,11 @@ Two alternatives exist if you ever want them, but the helper is the recommended 
 The helper never commits — by design, not omission. Whether Codex's sandbox can write `.git` varies by
 version, OS, and execution path, so relying on it is a coin flip. The robust contract is: Codex edits
 the working tree, the orchestrator reviews and commits. See [review-and-land.md](review-and-land.md).
+
+## Run controls in result.json
+
+`--watch` adds `watched: [{ dir, changed }]` (`changed` is `false`, `true`, or `null` when the state
+could not be read, which fails like a change). `--require-return` adds `missingReturnFields` to a
+completed run. A tripped control sets `status` to `failed` and `exitCode` to `4` (watched folder) or
+`6` (missing field), with the reason in `error`; when both trip, `4` wins. Codex uses its own exit
+codes too, so read `error` rather than the number alone.
