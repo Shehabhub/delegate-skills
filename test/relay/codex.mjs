@@ -582,6 +582,28 @@ const own = h.freshRepo("watched-own-codex");
 const self = control("watch-own", ["--watch", own], {}, own);
 h.check("codex --watch: the working repository itself is refused", self.status === 2 && !existsSync(self.outDir));
 
+// The watch is judged again after the implementer's shutdown writes, and the exit code has to follow that verdict.
+if (h.WIN) {
+  console.log("  skip  codex --watch on abort: Windows delivers no catchable SIGTERM to drive it");
+} else {
+  const guarded = h.freshRepo("watched-abort-codex");
+  const outDir = join(h.scratch, "out-watch-abort-codex");
+  const pidFile = join(h.scratch, "pid-watch-abort-codex");
+  const child = h.runRelay("codex", h.freshRepo("work-watch-abort-codex"), outDir, ["--watch", guarded], {
+    SMOKE_MODE: "abort", SMOKE_PID_FILE: pidFile, SMOKE_GRAND_PID_FILE: join(h.scratch, "grandpid-watch-abort-codex"),
+    SMOKE_LATE_FILE: join(guarded, "late.txt"),
+  });
+  h.check("codex --watch on abort: the fake implementer came up", await h.until(() => existsSync(pidFile), 10_000));
+  child.kill("SIGTERM");
+  const code = await new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(null), 20_000);
+    child.on("close", (status) => { clearTimeout(timer); resolve(status); });
+  });
+  const verdict = existsSync(join(outDir, "result.json")) ? h.result(outDir) : {};
+  h.check(`codex --watch on abort: a write during shutdown ends in exit 4 (got ${code}, result ${verdict.exitCode})`,
+    code === 4 && verdict.exitCode === 4 && verdict.status === "failed");
+}
+
 // A CRLF checkout once reduced --help to carriage returns, so each line overwrote the last in a terminal.
 const help = spawnSync(process.execPath, [h.relayPath("codex"), "--help"], { env: h.baseEnv, encoding: "utf8" });
 h.check("codex --help: one option per line", help.stdout.includes("\n  --brief <file>") && !help.stdout.includes("\r"));
