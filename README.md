@@ -56,6 +56,9 @@ All are off by default, so the upstream behaviour is unchanged. Limits of each:
 How they are checked: the repository tests run them against a simulated Codex, and Codex CLI 0.173 accepts the
 subagent and memory switches (`codex features list`). They have not yet been exercised in a live model run.
 
+Also fixed here, for every relay: on a Windows checkout `--help` printed as overwritten lines. Scripts now keep
+LF line endings (`.gitattributes`).
+
 ## Choose how you delegate
 
 ### Create a fleet

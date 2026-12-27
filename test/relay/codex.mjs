@@ -565,4 +565,8 @@ h.check("codex --watch: a folder git cannot read is refused before the run",
 const own = h.freshRepo("watched-own-codex");
 const self = control("watch-own", ["--watch", own], {}, own);
 h.check("codex --watch: the working repository itself is refused", self.status === 2 && !existsSync(self.outDir));
+
+// A CRLF checkout once reduced --help to carriage returns, so each line overwrote the last in a terminal.
+const help = spawnSync(process.execPath, [h.relayPath("codex"), "--help"], { env: h.baseEnv, encoding: "utf8" });
+h.check("codex --help: one option per line", help.stdout.includes("\n  --brief <file>") && !help.stdout.includes("\r"));
 }
