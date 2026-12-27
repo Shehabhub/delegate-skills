@@ -1,0 +1,3 @@
+# Scripts are read back as text (--help prints the header comment), so keep LF on every checkout.
+*.mjs text eol=lf
+*.cjs text eol=lf
